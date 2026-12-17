@@ -1,7 +1,9 @@
 FROM python:3.11-alpine
 EXPOSE 8080
 ENV TZ="UTC"
-RUN apk add curl tzdata && \
+# Pick up security updates newer than the base image (e.g. ca-certificates)
+RUN apk upgrade --no-cache && \
+  apk add --no-cache curl tzdata && \
   pip install -U pip
 
 # Install dependencies:
