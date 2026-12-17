@@ -133,3 +133,44 @@ class TestJobsControllerRace(object):
         got_ids = [j["job_id"] for j in resp.json()]
         assert len(resp.json()) == len(job_ids)
         assert sorted(list(map(int, got_ids))) == sorted(job_ids)
+
+
+class TestJobsRunAutocreateRace(object):
+    @pytest.fixture()
+    def run_name(self, paddles_server_url):
+        # the run is deliberately not created; the job POSTs race to create it
+        run = "test-jobs-autocreate-" + datetime.now().strftime(
+            "%Y-%m-%dT%H:%M:%S.%f"
+        )
+        yield run
+        requests.delete(paddles_server_url + "/runs/" + run + "/")
+
+    def test_concurrent_job_posts_create_run(self, paddles_server_url, run_name):
+        run_uri = paddles_server_url + "/runs/" + run_name + "/jobs/"
+        job_ids = list(range(1, 50))
+
+        def post_job(job_id):
+            return requests.post(
+                run_uri,
+                data=json.dumps(
+                    dict(
+                        job_id=job_id,
+                        name=run_name,
+                        status="queued",
+                        machine_type="mtype",
+                        os_type="os",
+                        os_version="ver",
+                    )
+                ),
+                headers={"content-type": "application/json"},
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            responses = list(executor.map(post_job, job_ids))
+        failed = [(r.status_code, r.text) for r in responses if not r.ok]
+        assert failed == []
+
+        resp = requests.get(run_uri)
+        assert resp.status_code == 200
+        got_ids = sorted(int(job["job_id"]) for job in resp.json())
+        assert got_ids == job_ids

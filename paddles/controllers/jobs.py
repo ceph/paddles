@@ -2,7 +2,7 @@ import logging
 
 from pecan import expose, request
 from sqlalchemy import desc, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import load_only
 
 from paddles import models
@@ -117,8 +117,14 @@ class JobsController(object):
         else:
             return None
 
-    def _create_run(self):
-        self.run = run = create_run(self.run_name)
+    @retryOperation(exceptions=(OperationalError, IntegrityError))
+    def _find_or_create_run(self):
+        run = self._find_run()
+        if run is None:
+            run = create_run(self.run_name)
+            # flush now so losing a race on ix_runs_name fails here, where the
+            # rollback discards only this lookup and the retry finds the run
+            request.session.flush()
         return run
 
     @expose(generic=True, template="json")
@@ -153,9 +159,7 @@ class JobsController(object):
             request.session.rollback()
             error("/errors/invalid/", "could not decode JSON body")
         # we allow empty data to be pushed
-        self.run = self._find_run()
-        if not self.run:
-            self._create_run()
+        self.run = self._find_or_create_run()
 
         job = self._create_job(data)
         return dict({"job_id": job.job_id, "status": job.status})

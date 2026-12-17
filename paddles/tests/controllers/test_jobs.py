@@ -2,7 +2,8 @@ from datetime import datetime
 
 from sqlalchemy import select
 
-from paddles.models import TEUTHOLOGY_TIMESTAMP_FMT, Job
+from paddles.controllers.jobs import JobsController
+from paddles.models import TEUTHOLOGY_TIMESTAMP_FMT, Job, Run
 from paddles.util import local_datetime_to_utc
 
 
@@ -77,6 +78,26 @@ class TestJobsController:
         app.post_json("/runs/foo/jobs/", job_conf | {"user": "user1"})
         response = app.get("/runs/foo/jobs/1/")
         assert response.json["job_id"] == "1"
+
+    def test_create_run_lost_race(self, app, job_conf, session, monkeypatch):
+        # another request creates the run between our lookup and our insert
+        app.post_json("/runs/", dict(name="foo"))
+        find_run = JobsController._find_run
+        calls = []
+
+        def racy_find_run(self):
+            run = find_run(self)
+            calls.append(run)
+            # pretend the run did not exist yet at the first lookup
+            return None if len(calls) == 1 else run
+
+        monkeypatch.setattr(JobsController, "_find_run", racy_find_run)
+        response = app.post_json("/runs/foo/jobs/", job_conf, expect_errors=True)
+        assert response.status_int == 200, response.text
+        runs = session.scalars(select(Run).where(Run.name == "foo")).all()
+        assert len(runs) == 1
+        job = session.scalars(select(Job).where(Job.run_id == runs[0].id)).one()
+        assert job.job_id == "1"
 
     def test_slice_valid(self, app, job_conf):
         app.post_json("/runs/foo/jobs/", job_conf)
