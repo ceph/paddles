@@ -1,4 +1,5 @@
 import logging
+import reprlib
 
 from pecan import conf, expose, request
 from sqlalchemy import Date, cast, select
@@ -8,9 +9,23 @@ from paddles.controllers.jobs import JobsController
 from paddles.controllers.util import offset_query
 from paddles.decorators import retryOperation
 from paddles.models import Job, Run, RunTag
+from paddles.models.run_tags import unstorable_reason
 from paddles.util import local_datetime_to_utc
 
 log = logging.getLogger(__name__)
+
+
+def _check_tags(tags):
+    """
+    Reject a run's ``tags`` with a 400 unless it's a list of strings that
+    run_tags.tag can hold.
+    """
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        error("/errors/invalid/", "'tags' must be a list of strings")
+    for tag in tags:
+        reason = unstorable_reason(tag.strip())
+        if reason is not None:
+            error("/errors/invalid/", f"tag {reprlib.repr(tag)} {reason}")
 
 
 def filter_query_by_tags(query, tags_param):
@@ -74,10 +89,7 @@ class RunController(object):
 
         if "tags" in data:
             tags = data["tags"]
-            if not isinstance(tags, list):
-                error("/errors/invalid/", "'tags' must be a list of strings")
-            if not all(isinstance(t, str) for t in tags):
-                error("/errors/invalid/", "'tags' must be a list of strings")
+            _check_tags(tags)
             self.run.set_tags(tags)
             request.session.commit()
 
@@ -363,10 +375,7 @@ class RunsController(object):
             error("/errors/invalid/", "could not find required key: 'name'")
 
         if tags is not None:
-            if not isinstance(tags, list):
-                error("/errors/invalid/", "'tags' must be a list of strings")
-            if not all(isinstance(t, str) for t in tags):
-                error("/errors/invalid/", "'tags' must be a list of strings")
+            _check_tags(tags)
 
         if not request.session.scalars(select(Run).filter_by(name=name)).first():
             create_run(name, tags=tags)
