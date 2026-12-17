@@ -174,3 +174,42 @@ class TestJobsRunAutocreateRace(object):
         assert resp.status_code == 200
         got_ids = sorted(int(job["job_id"]) for job in resp.json())
         assert got_ids == job_ids
+
+
+class TestRunStatusRace(object):
+    @pytest.fixture()
+    def run_name(self, paddles_server_url):
+        run = "test-run-status-" + datetime.now().strftime("%Y-%m-%dT%H:%M:%S.%f")
+        yield run
+        requests.delete(paddles_server_url + "/runs/" + run + "/")
+
+    def test_concurrent_job_updates_set_run_status(self, paddles_server_url, run_name):
+        run_uri = paddles_server_url + "/runs/" + run_name + "/"
+        headers = {"content-type": "application/json"}
+        job_ids = list(range(1, 33))
+        for job_id in job_ids:
+            resp = requests.post(
+                run_uri + "jobs/",
+                data=json.dumps(dict(job_id=job_id, name=run_name, status="running")),
+                headers=headers,
+            )
+            assert resp.ok, resp.text
+        assert requests.get(run_uri).json()["status"] == "running"
+
+        def finish_job(job_id):
+            return requests.put(
+                run_uri + "jobs/" + str(job_id) + "/",
+                data=json.dumps(dict(status="pass")),
+                headers=headers,
+            )
+
+        # every job finishes at once; the last ones to commit must still see
+        # each other, or the run stays "running"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            responses = list(executor.map(finish_job, job_ids))
+        failed = [(r.status_code, r.text) for r in responses if not r.ok]
+        assert failed == []
+
+        run = requests.get(run_uri).json()
+        assert run["results"]["pass"] == len(job_ids)
+        assert run["status"] == "finished pass"

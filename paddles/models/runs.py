@@ -10,6 +10,7 @@ from sqlalchemy import (
     func,
     select,
 )
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import (
     Mapped,
@@ -326,6 +327,19 @@ class Run(Base):
             return "queued"
         return "unknown"
 
+    def _lock_row(self):
+        """
+        Row-lock this run until the transaction ends and re-read its status,
+        so that concurrent job changes recompute the status one at a time.
+        Without the lock two transactions can each miss the other's job and
+        store a stale status.
+        """
+        session = object_session(self)
+        if session is None or not sa_inspect(self).persistent:
+            return
+        # NO KEY UPDATE: does not block the foreign-key check of a job INSERT
+        session.refresh(self, ["status"], with_for_update=dict(key_share=True))
+
     def set_status(self):
         """
         Recompute ``status`` from the statuses of this run's jobs and store
@@ -335,6 +349,7 @@ class Run(Base):
 
         :returns: ``(old_status, new_status)``
         """
+        self._lock_row()
         old_status = self.status
         new_status = self._status_from_results(self.results)
         if new_status != old_status:
@@ -347,6 +362,7 @@ class Run(Base):
         the loaded ``jobs`` collection. Used after jobs are deleted, when the
         collection may be stale.
         """
+        self._lock_row()
         rows = session.execute(
             select(Job.status, func.count())
             .where(Job.run_id == self.id)
