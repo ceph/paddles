@@ -91,9 +91,13 @@ def db_connection(db_engine: Engine) -> Iterator[Connection]:
 @pytest.fixture(scope="function")
 def session_factory(db_connection: Connection) -> Iterator[sessionmaker]:
     transaction = db_connection.begin()
-    yield sessionmaker(bind=db_connection)
-    if not transaction._deactivated_from_connection:
-        transaction.rollback()
+    # each session gets its own SAVEPOINT, so a session rollback (e.g. from
+    # @retryOperation) can't end the outer transaction
+    yield sessionmaker(bind=db_connection, join_transaction_mode="create_savepoint")
+    assert transaction.is_active, (
+        "a session rolled back the test's outer transaction; data may have leaked"
+    )
+    transaction.rollback()
 
 
 @pytest.fixture(scope="function")
