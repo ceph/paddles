@@ -16,9 +16,11 @@ from sqlalchemy import (
     select,
     # update,
 )
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import (
     Mapped,
     mapped_column,
+    object_session,
     relationship,
 )
 from sqlalchemy.orm.exc import DetachedInstanceError
@@ -137,6 +139,11 @@ class Node(Base):
         """
         :param values: a dict.
         """
+        session = object_session(self)
+        if session is not None and sa_inspect(self).persistent:
+            # lock the row and re-read it, so the checks in _update() see what
+            # a concurrent request committed
+            session.refresh(self, with_for_update=dict(key_share=True))
         self._update(values)
 
     def _update(self, values):
