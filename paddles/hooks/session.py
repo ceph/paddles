@@ -24,7 +24,7 @@ class SessionHook(TransactionHook):
         status_code = getattr(state.response, 'status_int', 200)
         if session:
             try:
-                if status_code > 400:
+                if status_code >= 400:
                     session.rollback()
                 else:
                     session.commit()

@@ -36,16 +36,31 @@ def _http_exception_message(error):
     return "request failed"
 
 
+def rollback_request_session(state):
+    """
+    Discard what a failed request wrote. This hook runs before
+    SessionHook.on_error, and its internal redirect or returned response
+    keeps that from running, so SessionHook.after would otherwise commit
+    the request's session: on a redirect it still sees the original status
+    (200), and it commits on a 400.
+    """
+    session = getattr(getattr(state, "request", None), "session", None)
+    if session is not None:
+        session.rollback()
+
+
 class PaddlesErrorHook(PecanHook):
     def on_error(self, state, e):
-        if isinstance(e, PaddlesError):
-            redirect_error(e)
-            return
-
         if isinstance(e, exc.HTTPRedirection):
             # e.g. pecan's trailing-slash redirect. Leave it alone so the
             # Location header survives; clients like teuthology follow it.
             return None
+
+        rollback_request_session(state)
+
+        if isinstance(e, PaddlesError):
+            redirect_error(e)
+            return
 
         if isinstance(e, exc.HTTPException):
             return json_error_response(e.status_int, _http_exception_message(e))
