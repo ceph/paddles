@@ -1,8 +1,10 @@
+import pytest
 import pytz
 import tzlocal
 from sqlalchemy import select
 
 from paddles.models import Job, Run
+from paddles.models.run_tags import TAG_MAX_LENGTH, normalize_tags
 
 
 class TestRunModel:
@@ -280,3 +282,22 @@ class TestRunModel:
         new_run = Run("run_tags_empty_json")
         run_json = new_run.__json__()
         assert run_json["tags"] == []
+
+
+class TestNormalizeTags:
+    def test_normalizes(self):
+        assert normalize_tags([" a ", "b", "a", "", "  "]) == ["a", "b"]
+
+    @pytest.mark.parametrize("tags", ["a", None, ["a", 1], ("a",)])
+    def test_not_a_list_of_strings(self, tags):
+        with pytest.raises(TypeError):
+            normalize_tags(tags)
+
+    def test_too_long(self):
+        assert normalize_tags(["x" * TAG_MAX_LENGTH]) == ["x" * TAG_MAX_LENGTH]
+        with pytest.raises(ValueError):
+            normalize_tags(["x" * (TAG_MAX_LENGTH + 1)])
+
+    def test_comma(self):
+        with pytest.raises(ValueError):
+            normalize_tags(["a,b"])

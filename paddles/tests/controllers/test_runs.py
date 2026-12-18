@@ -292,6 +292,73 @@ class TestRunController:
         )
         assert response.status_int == 404
 
+    def test_put_tags_subset_removes(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["a", "b"]))
+        app.put_json("/runs/foo/", dict(tags=["b"]))
+        assert app.get("/runs/foo/").json["tags"] == ["b"]
+        assert app.get("/runs/tags/").json == ["b"]
+
+    def test_put_empty_tags_clears(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["a", "b"]))
+        app.put_json("/runs/foo/", dict(tags=[]))
+        assert app.get("/runs/foo/").json["tags"] == []
+
+    def test_tags_are_stripped_and_deduplicated(self, app):
+        app.post_json("/runs/", dict(name="foo"))
+        app.put_json("/runs/foo/", dict(tags=[" a ", "a", ""]))
+        assert app.get("/runs/foo/").json["tags"] == ["a"]
+
+    def test_tag_of_max_length(self, app):
+        tag = "x" * 256
+        app.post_json("/runs/", dict(name="foo", tags=[tag]))
+        assert app.get("/runs/foo/").json["tags"] == [tag]
+
+    @pytest.mark.parametrize("method", ["post", "put"])
+    def test_too_long_tag(self, app, method):
+        response = self._write_tags(app, method, ["x" * 257])
+        assert response.status_int == 400
+        assert "at most 256 characters" in response.json["message"]
+
+    @pytest.mark.parametrize("method", ["post", "put"])
+    def test_tag_with_comma(self, app, method):
+        response = self._write_tags(app, method, ["a,b"])
+        assert response.status_int == 400
+        assert "commas" in response.json["message"]
+
+    @pytest.mark.parametrize("method", ["post", "put"])
+    def test_tags_not_strings(self, app, method):
+        response = self._write_tags(app, method, ["a", 1])
+        assert response.status_int == 400
+
+    @staticmethod
+    def _write_tags(app, method, tags):
+        if method == "post":
+            return app.post_json(
+                "/runs/", dict(name="foo", tags=tags), expect_errors=True
+            )
+        app.post_json("/runs/", dict(name="foo"))
+        return app.put_json("/runs/foo/", dict(tags=tags), expect_errors=True)
+
+    @pytest.mark.parametrize("body", [["foo"], "foo", 1])
+    def test_post_body_not_object(self, app, body):
+        response = app.post_json("/runs/", body, expect_errors=True)
+        assert response.status_int == 400
+        assert response.json["message"] == "the JSON body must be an object"
+
+    @pytest.mark.parametrize("body", [["tags"], "mytags"])
+    def test_put_body_not_object(self, app, body):
+        app.post_json("/runs/", dict(name="foo", tags=["a"]))
+        response = app.put_json("/runs/foo/", body, expect_errors=True)
+        assert response.status_int == 400
+        assert app.get("/runs/foo/").json["tags"] == ["a"]
+
+    def test_filter_by_repeated_tags_param(self, app):
+        app.post_json("/runs/", dict(name="run_a", tags=["reef", "squid"]))
+        app.post_json("/runs/", dict(name="run_b", tags=["squid"]))
+        response = app.get("/runs/?tags=reef&tags=squid")
+        assert response.status_int == 200
+        assert [run["name"] for run in response.json] == ["run_a"]
+
 
 class TestRunControllerDateFilters:
     @pytest.fixture(scope="function", autouse=True)

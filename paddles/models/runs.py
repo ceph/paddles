@@ -23,7 +23,7 @@ from sqlalchemy.orm.exc import DetachedInstanceError
 from paddles import conf
 from paddles.models import TEUTHOLOGY_TIMESTAMP_FMT, Base
 from paddles.models.jobs import Job
-from paddles.models.run_tags import RunTag
+from paddles.models.run_tags import RunTag, normalize_tags
 from paddles.util import local_datetime_to_utc, utcnow
 
 suite_names = [
@@ -184,18 +184,10 @@ class Run(Base):
         return [row.tag for row in self.run_tag_rows]
 
     def set_tags(self, tags):
-        if not isinstance(tags, list):
-            raise TypeError("tags must be a list")
-        normalized = []
-        seen = set()
-        for item in tags:
-            if not isinstance(item, str):
-                raise TypeError("tags must be a list of strings")
-            tag = item.strip()
-            if not tag or tag in seen:
-                continue
-            seen.add(tag)
-            normalized.append(tag)
+        """
+        Replace the run's tags with ``tags`` (see ``normalize_tags``).
+        """
+        normalized = normalize_tags(tags)
         session = object_session(self)
         if session is not None:
             session.flush()
