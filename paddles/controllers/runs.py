@@ -8,21 +8,50 @@ from paddles.controllers.jobs import JobsController
 from paddles.controllers.util import offset_query
 from paddles.decorators import retryOperation
 from paddles.models import Job, Run, RunTag
+from paddles.models.run_tags import normalize_tags
 from paddles.util import local_datetime_to_utc
 
 log = logging.getLogger(__name__)
+
+
+def json_object():
+    """
+    The request's JSON body, which must be an object; 400 if it is not.
+    """
+    try:
+        data = request.json
+    except ValueError:
+        request.session.rollback()
+        error("/errors/invalid/", "could not decode JSON body")
+    if not isinstance(data, dict):
+        error("/errors/invalid/", "the JSON body must be an object")
+    return data
+
+
+def checked_tags(tags):
+    """
+    ``tags`` normalized (see ``normalize_tags``); 400 if they are invalid.
+    """
+    try:
+        return normalize_tags(tags)
+    except (TypeError, ValueError) as e:
+        error("/errors/invalid/", str(e))
 
 
 def filter_query_by_tags(query, tags_param):
     """
     Filter runs that contain all comma-separated tags in tags_param.
 
-    tags_param is the ?tags= query string value.
+    tags_param is the ?tags= query string value: a list of them if the
+    parameter is repeated, as in ?tags=a&tags=b, which means the same as
+    ?tags=a,b.
     """
-    for t in tags_param.split(","):
-        t = t.strip()
-        if t:
-            query = query.filter(Run.run_tag_rows.any(RunTag.tag == t))
+    values = tags_param if isinstance(tags_param, list) else [tags_param]
+    for value in values:
+        for t in value.split(","):
+            t = t.strip()
+            if t:
+                query = query.filter(Run.run_tag_rows.any(RunTag.tag == t))
     return query
 
 
@@ -41,6 +70,53 @@ def latest_runs(fields=None, count=conf.default_latest_runs_count, page=1, tags=
             session.rollback()
             error("/errors/invalid/", "an invalid field was specified")
     return runs
+
+
+class RunTagsController(object):
+    """
+    /runs/<name>/tags/: one run's tags.
+
+    GET gives them. POST {"add": [...], "remove": [...]} adds and removes
+    tags without touching the others, and gives the run's tags afterwards:
+    unlike PUT /runs/<name>/ {"tags": [...]}, which replaces them all, two
+    clients that add tags to a run at once both keep theirs.
+    """
+
+    def _run(self):
+        name = request.context.get("run_name")
+        run = request.session.scalars(select(Run).filter_by(name=name)).first()
+        if not run:
+            error("/errors/not_found/", "run not found")
+        return run
+
+    @expose(generic=True, template="json")
+    @retryOperation
+    def index(self):
+        return self._run().tags
+
+    @index.when(method="POST", template="json")
+    def index_post(self):
+        data = json_object()
+        unknown = sorted(set(data) - {"add", "remove"})
+        if unknown:
+            error(
+                "/errors/invalid/",
+                "unknown keys: %s; expected 'add' and/or 'remove'"
+                % ", ".join(unknown),
+            )
+        add = checked_tags(data.get("add", []))
+        remove = checked_tags(data.get("remove", []))
+        try:
+            tags = self._change(add, remove)
+        except ValueError as e:
+            error("/errors/invalid/", str(e))
+        request.session.commit()
+        log.info("Changed the tags of run %s: +%r -%r", request.context.get("run_name"), add, remove)
+        return tags
+
+    @retryOperation
+    def _change(self, add, remove):
+        return self._run().change_tags(add=add, remove=remove)
 
 
 class RunController(object):
@@ -66,19 +142,10 @@ class RunController(object):
     def index_put(self):
         if not self.run:
             error("/errors/not_found/", "attempted to update a non-existent run")
-        try:
-            data = request.json
-        except ValueError:
-            request.session.rollback()
-            error("/errors/invalid/", "could not decode JSON body")
+        data = json_object()
 
         if "tags" in data:
-            tags = data["tags"]
-            if not isinstance(tags, list):
-                error("/errors/invalid/", "'tags' must be a list of strings")
-            if not all(isinstance(t, str) for t in tags):
-                error("/errors/invalid/", "'tags' must be a list of strings")
-            self.run.set_tags(tags)
+            self.run.set_tags(checked_tags(data["tags"]))
             request.session.commit()
 
         log.info("Updated run: %r", self.run)
@@ -94,6 +161,8 @@ class RunController(object):
         return dict()
 
     jobs = JobsController()
+
+    tags = RunTagsController()
 
 
 class RunFilterIndexController(object):
@@ -351,22 +420,15 @@ class RunsController(object):
 
     @index.when(method="POST", template="json")
     def index_post(self):
-        session = request.session
-        try:
-            name = request.json.get("name")
-            tags = request.json.get("tags")
-        except ValueError:
-            session.rollback()
-            error("/errors/invalid/", "could not decode JSON body")
+        data = json_object()
+        name = data.get("name")
+        tags = data.get("tags")
 
         if not name:
             error("/errors/invalid/", "could not find required key: 'name'")
 
         if tags is not None:
-            if not isinstance(tags, list):
-                error("/errors/invalid/", "'tags' must be a list of strings")
-            if not all(isinstance(t, str) for t in tags):
-                error("/errors/invalid/", "'tags' must be a list of strings")
+            tags = checked_tags(tags)
 
         if not request.session.scalars(select(Run).filter_by(name=name)).first():
             create_run(name, tags=tags)

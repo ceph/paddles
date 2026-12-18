@@ -1,8 +1,10 @@
+import pytest
 import pytz
 import tzlocal
 from sqlalchemy import select
 
-from paddles.models import Job, Run
+from paddles.models import Job, Run, RunTag
+from paddles.models.run_tags import TAG_MAX_LENGTH, normalize_tags
 
 
 class TestRunModel:
@@ -263,6 +265,33 @@ class TestRunModel:
         new_run = Run("run_with_tags", tags=["tracker-456"])
         assert new_run.tags == ["tracker-456"]
 
+    def test_change_tags(self, session, name):
+        run = Run(name, tags=["a", "b"])
+        session.add(run)
+        session.flush()
+        assert run.change_tags(add=["c", "a"], remove=["b"]) == ["a", "c"]
+        assert run.change_tags() == ["a", "c"]
+
+    def test_change_tags_sees_tags_added_elsewhere(self, session, name):
+        run = Run(name, tags=["a"])
+        session.add(run)
+        session.flush()
+        assert run.tags == ["a"]
+        # another writer adds "b", which this session's run hasn't loaded
+        session.add(RunTag(run_id=run.id, tag="b"))
+        session.flush()
+        # removing it only works if change_tags reads the tags afresh
+        assert run.change_tags(add=["c"], remove=["b"]) == ["a", "c"]
+
+    def test_change_tags_add_and_remove_same(self, session, name):
+        run = Run(name)
+        session.add(run)
+        session.flush()
+        with pytest.raises(ValueError):
+            run.change_tags(add=["a"], remove=["a"])
+
+
+
     def test_run_multiple_tags(self):
         new_run = Run("run_multi_tags", tags=["alpha", "beta"])
         assert sorted(new_run.tags) == ["alpha", "beta"]
@@ -280,3 +309,22 @@ class TestRunModel:
         new_run = Run("run_tags_empty_json")
         run_json = new_run.__json__()
         assert run_json["tags"] == []
+
+
+class TestNormalizeTags:
+    def test_normalizes(self):
+        assert normalize_tags([" a ", "b", "a", "", "  "]) == ["a", "b"]
+
+    @pytest.mark.parametrize("tags", ["a", None, ["a", 1], ("a",)])
+    def test_not_a_list_of_strings(self, tags):
+        with pytest.raises(TypeError):
+            normalize_tags(tags)
+
+    def test_too_long(self):
+        assert normalize_tags(["x" * TAG_MAX_LENGTH]) == ["x" * TAG_MAX_LENGTH]
+        with pytest.raises(ValueError):
+            normalize_tags(["x" * (TAG_MAX_LENGTH + 1)])
+
+    def test_comma(self):
+        with pytest.raises(ValueError):
+            normalize_tags(["a,b"])
