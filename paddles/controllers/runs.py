@@ -261,7 +261,9 @@ class DateController(RunFilterController):
         (self.to_date, self.to_date_str) = date_from_string(
             self.value, hours="23:59:59"
         )
-        return query.filter(Run.scheduled.between(self.from_date, self.to_date))
+        return query.filter(
+            Run.scheduled.between(self.from_date, self.to_date.replace(microsecond=999999))
+        )
 
     @expose("json")
     def index(self, count=conf.default_latest_runs_count, page=1):
@@ -324,7 +326,7 @@ class DateRangeController(object):
         (self.to_date, self.to_date_str) = date_from_string(to_date, hours="23:59:59")
         base_query = request.context.get("query", select(Run))
         request.context["query"] = base_query.filter(
-            Run.scheduled.between(self.from_date, self.to_date)
+            Run.scheduled.between(self.from_date, self.to_date.replace(microsecond=999999))
         )
         return request.session.scalars(request.context["query"]).all()
 
