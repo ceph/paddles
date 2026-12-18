@@ -134,6 +134,39 @@ class TestJobsControllerRace(object):
         assert len(resp.json()) == len(job_ids)
         assert sorted(list(map(int, got_ids))) == sorted(job_ids)
 
+    def test_job_create_threaded_with_tags(self, paddles_server_url, create_run):
+        # teuthology-suite --tag puts the same tags in every job of a run,
+        # and jobs are POSTed nearly at once
+        tags = ["race-a", "race-b", "race-c"]
+        headers = {"content-type": "application/json"}
+        run_uri = paddles_server_url + "/runs/" + self.run + "/jobs/"
+
+        def job_create(job_id):
+            job_data = dict(
+                job_id=job_id,
+                status="queued",
+                run=self.run,
+                name=str(job_id),
+                machine_type="mtype",
+                os_type="os",
+                os_version="ver",
+                tags=tags,
+            )
+            return requests.post(run_uri, data=json.dumps(job_data), headers=headers)
+
+        job_ids = list(range(1, 50))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            responses = list(executor.map(job_create, job_ids))
+        for response in responses:
+            assert response.ok, response.text
+
+        resp = requests.get(run_uri)
+        assert resp.status_code == 200
+        got_ids = sorted(int(job["job_id"]) for job in resp.json())
+        assert got_ids == job_ids
+        resp = requests.get(paddles_server_url + "/runs/" + self.run + "/")
+        assert resp.json()["tags"] == tags
+
 
 class TestJobsRunAutocreateRace(object):
     @pytest.fixture()
@@ -175,6 +208,45 @@ class TestJobsRunAutocreateRace(object):
         got_ids = sorted(int(job["job_id"]) for job in resp.json())
         assert got_ids == job_ids
 
+    def test_concurrent_tagged_job_posts_create_run(
+        self, paddles_server_url, run_name
+    ):
+        # teuthology-suite --tag: the first jobs of a new run arrive at once,
+        # all carrying tags; each job here carries a different subset
+        run_uri = paddles_server_url + "/runs/" + run_name + "/jobs/"
+        tags = ["race-a", "race-b", "race-c"]
+        job_ids = list(range(1, 50))
+
+        def post_job(job_id):
+            return requests.post(
+                run_uri,
+                data=json.dumps(
+                    dict(
+                        job_id=job_id,
+                        name=run_name,
+                        status="queued",
+                        machine_type="mtype",
+                        os_type="os",
+                        os_version="ver",
+                        tags=tags[: 1 + job_id % len(tags)],
+                    )
+                ),
+                headers={"content-type": "application/json"},
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            responses = list(executor.map(post_job, job_ids))
+        failed = [(r.status_code, r.text) for r in responses if not r.ok]
+        assert failed == []
+
+        resp = requests.get(run_uri)
+        assert resp.status_code == 200
+        got_ids = sorted(int(job["job_id"]) for job in resp.json())
+        assert got_ids == job_ids
+        # one entry per run_tags row, so this also rules out duplicate rows
+        resp = requests.get(paddles_server_url + "/runs/" + run_name + "/")
+        assert resp.json()["tags"] == tags
+
 
 class TestRunStatusRace(object):
     @pytest.fixture()
@@ -213,3 +285,54 @@ class TestRunStatusRace(object):
         run = requests.get(run_uri).json()
         assert run["results"]["pass"] == len(job_ids)
         assert run["status"] == "finished pass"
+
+
+class TestJobTagsLiveServer(object):
+    """
+    Tags that only a real PostgreSQL server rejects; SQLite accepts them.
+    """
+
+    @pytest.fixture()
+    def run_name(self, paddles_server_url):
+        run = "test-job-tags-" + datetime.now().strftime("%Y-%m-%dT%H:%M:%S.%f")
+        yield run
+        requests.delete(paddles_server_url + "/runs/" + run + "/")
+
+    def _post_job(self, paddles_server_url, run_name, conf):
+        return requests.post(
+            paddles_server_url + "/runs/" + run_name + "/jobs/",
+            data=json.dumps(
+                dict(name=run_name, machine_type="mtype", os_type="os", os_version="ver")
+                | conf
+            ),
+            headers={"content-type": "application/json"},
+        )
+
+    @pytest.mark.parametrize(
+        "bad_tag",
+        ["x" * 257, "\U0001F600" * 257, "a\x00b", "a\ud800b"],
+        ids=["too-long", "too-many-chars", "nul", "lone-surrogate"],
+    )
+    @pytest.mark.parametrize("path", ["job_id", "queue"])
+    def test_unstorable_tags_are_skipped(
+        self, paddles_server_url, run_name, bad_tag, path
+    ):
+        conf = dict(job_id=1) if path == "job_id" else dict(queue="q")
+        response = self._post_job(
+            paddles_server_url, run_name, conf | dict(tags=["reef", bad_tag])
+        )
+        assert response.ok, response.text
+        resp = requests.get(paddles_server_url + "/runs/" + run_name + "/jobs/")
+        assert len(resp.json()) == 1
+        resp = requests.get(paddles_server_url + "/runs/" + run_name + "/")
+        assert resp.json()["tags"] == ["reef"]
+
+    def test_many_tags(self, paddles_server_url, run_name):
+        # more rows than one statement can bind parameters for on PostgreSQL
+        tags = [f"t{i:05}" for i in range(40_000)]
+        response = self._post_job(
+            paddles_server_url, run_name, dict(job_id=1, tags=tags)
+        )
+        assert response.ok, response.text
+        resp = requests.get(paddles_server_url + "/runs/" + run_name + "/")
+        assert sorted(resp.json()["tags"]) == tags
