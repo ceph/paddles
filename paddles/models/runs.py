@@ -185,11 +185,15 @@ class Run(Base):
 
     def set_tags(self, tags):
         """
-        Replace the run's tags with ``tags`` (see ``normalize_tags``).
+        Replace the run's tags with ``tags`` (see ``normalize_tags``). A
+        client that wants to add or remove a tag without knowing the others
+        should use ``change_tags``.
         """
         normalized = normalize_tags(tags)
         session = object_session(self)
         if session is not None:
+            # one tag change of this run at a time (see change_tags)
+            self._lock_row()
             session.flush()
             if self.id is not None:
                 session.execute(
@@ -199,6 +203,50 @@ class Run(Base):
         self.run_tag_rows.clear()
         for tag in normalized:
             self.run_tag_rows.append(RunTag(tag=tag))
+
+    def change_tags(self, add=None, remove=None):
+        """
+        Add the tags ``add`` and remove the tags ``remove``, keeping the
+        run's other tags, and return the run's tags afterwards.
+
+        Unlike ``set_tags``, a client need not read the tags first and write
+        them all back, so two clients that change different tags of a run at
+        once both keep their changes. The run's row is locked until the
+        transaction ends, as ``set_tags`` locks it too, so the changes to one
+        run's tags are made one at a time, each on the tags the one before
+        left.
+
+        Adding a tag the run has, or removing one it doesn't, changes
+        nothing.
+
+        :raises TypeError: if ``add`` or ``remove`` is not a list of strings
+        :raises ValueError: if a tag is invalid (see ``normalize_tags``), or
+            is in both ``add`` and ``remove``
+        """
+        add = normalize_tags([] if add is None else add)
+        remove = normalize_tags([] if remove is None else remove)
+        both = sorted(set(add) & set(remove))
+        if both:
+            raise ValueError(
+                "tags may not be both added and removed: %s" % ", ".join(both))
+        session = object_session(self)
+        self._lock_row()
+        # the tags as the last change to commit left them: under READ
+        # COMMITTED, a statement after the lock sees what the change that
+        # held it committed
+        session.refresh(self, ["run_tag_rows"])
+        rows = {row.tag: row for row in self.run_tag_rows}
+        for tag in remove:
+            if tag in rows:
+                self.run_tag_rows.remove(rows.pop(tag))
+        for tag in add:
+            if tag not in rows:
+                rows[tag] = RunTag(tag=tag)
+                self.run_tag_rows.append(rows[tag])
+        session.flush()
+        # in the order a GET gives them
+        session.expire(self, ["run_tag_rows"])
+        return self.tags
 
     def __repr__(self):
         try:

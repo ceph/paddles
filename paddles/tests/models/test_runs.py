@@ -3,7 +3,7 @@ import pytz
 import tzlocal
 from sqlalchemy import select
 
-from paddles.models import Job, Run
+from paddles.models import Job, Run, RunTag
 from paddles.models.run_tags import TAG_MAX_LENGTH, normalize_tags
 
 
@@ -264,6 +264,33 @@ class TestRunModel:
     def test_run_tags(self):
         new_run = Run("run_with_tags", tags=["tracker-456"])
         assert new_run.tags == ["tracker-456"]
+
+    def test_change_tags(self, session, name):
+        run = Run(name, tags=["a", "b"])
+        session.add(run)
+        session.flush()
+        assert run.change_tags(add=["c", "a"], remove=["b"]) == ["a", "c"]
+        assert run.change_tags() == ["a", "c"]
+
+    def test_change_tags_sees_tags_added_elsewhere(self, session, name):
+        run = Run(name, tags=["a"])
+        session.add(run)
+        session.flush()
+        assert run.tags == ["a"]
+        # another writer adds "b", which this session's run hasn't loaded
+        session.add(RunTag(run_id=run.id, tag="b"))
+        session.flush()
+        # removing it only works if change_tags reads the tags afresh
+        assert run.change_tags(add=["c"], remove=["b"]) == ["a", "c"]
+
+    def test_change_tags_add_and_remove_same(self, session, name):
+        run = Run(name)
+        session.add(run)
+        session.flush()
+        with pytest.raises(ValueError):
+            run.change_tags(add=["a"], remove=["a"])
+
+
 
     def test_run_multiple_tags(self):
         new_run = Run("run_multi_tags", tags=["alpha", "beta"])

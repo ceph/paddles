@@ -72,6 +72,53 @@ def latest_runs(fields=None, count=conf.default_latest_runs_count, page=1, tags=
     return runs
 
 
+class RunTagsController(object):
+    """
+    /runs/<name>/tags/: one run's tags.
+
+    GET gives them. POST {"add": [...], "remove": [...]} adds and removes
+    tags without touching the others, and gives the run's tags afterwards:
+    unlike PUT /runs/<name>/ {"tags": [...]}, which replaces them all, two
+    clients that add tags to a run at once both keep theirs.
+    """
+
+    def _run(self):
+        name = request.context.get("run_name")
+        run = request.session.scalars(select(Run).filter_by(name=name)).first()
+        if not run:
+            error("/errors/not_found/", "run not found")
+        return run
+
+    @expose(generic=True, template="json")
+    @retryOperation
+    def index(self):
+        return self._run().tags
+
+    @index.when(method="POST", template="json")
+    def index_post(self):
+        data = json_object()
+        unknown = sorted(set(data) - {"add", "remove"})
+        if unknown:
+            error(
+                "/errors/invalid/",
+                "unknown keys: %s; expected 'add' and/or 'remove'"
+                % ", ".join(unknown),
+            )
+        add = checked_tags(data.get("add", []))
+        remove = checked_tags(data.get("remove", []))
+        try:
+            tags = self._change(add, remove)
+        except ValueError as e:
+            error("/errors/invalid/", str(e))
+        request.session.commit()
+        log.info("Changed the tags of run %s: +%r -%r", request.context.get("run_name"), add, remove)
+        return tags
+
+    @retryOperation
+    def _change(self, add, remove):
+        return self._run().change_tags(add=add, remove=remove)
+
+
 class RunController(object):
     def __init__(self, name):
         self.name = name
@@ -114,6 +161,8 @@ class RunController(object):
         return dict()
 
     jobs = JobsController()
+
+    tags = RunTagsController()
 
 
 class RunFilterIndexController(object):

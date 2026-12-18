@@ -360,6 +360,86 @@ class TestRunController:
         assert [run["name"] for run in response.json] == ["run_a"]
 
 
+class TestRunTagsController:
+    def test_get(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["b", "a"]))
+        assert app.get("/runs/foo/tags/").json == ["a", "b"]
+
+    def test_get_missing_run(self, app):
+        assert app.get("/runs/nope/tags/", expect_errors=True).status_int == 404
+
+    def test_add_keeps_other_tags(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["a"]))
+        response = app.post_json("/runs/foo/tags/", dict(add=["b"]))
+        assert response.json == ["a", "b"]
+        assert app.get("/runs/foo/").json["tags"] == ["a", "b"]
+
+    def test_add_existing_tag(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["a"]))
+        assert app.post_json("/runs/foo/tags/", dict(add=["a"])).json == ["a"]
+
+    def test_remove_keeps_other_tags(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["a", "b", "c"]))
+        response = app.post_json("/runs/foo/tags/", dict(remove=["b", "nope"]))
+        assert response.json == ["a", "c"]
+        assert app.get("/runs/tags/").json == ["a", "c"]
+
+    def test_add_and_remove(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["a", "b"]))
+        response = app.post_json(
+            "/runs/foo/tags/", dict(add=["c"], remove=["a"])
+        )
+        assert response.json == ["b", "c"]
+
+    def test_normalizes(self, app):
+        app.post_json("/runs/", dict(name="foo"))
+        response = app.post_json("/runs/foo/tags/", dict(add=[" a ", "a", ""]))
+        assert response.json == ["a"]
+
+    def test_interleaved_adds_keep_both(self, app):
+        # Two clients each add a tag after reading the run. With PUT, the
+        # second to write would put back the list it read, without the
+        # first's tag.
+        app.post_json("/runs/", dict(name="foo", tags=["a"]))
+        assert app.get("/runs/foo/tags/").json == ["a"]  # the first reads
+        assert app.get("/runs/foo/tags/").json == ["a"]  # the second reads
+        app.post_json("/runs/foo/tags/", dict(add=["b"]))
+        app.post_json("/runs/foo/tags/", dict(add=["c"]))
+        assert app.get("/runs/foo/").json["tags"] == ["a", "b", "c"]
+
+    def test_add_and_remove_same_tag(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["a"]))
+        response = app.post_json(
+            "/runs/foo/tags/", dict(add=["a"], remove=["a"]), expect_errors=True
+        )
+        assert response.status_int == 400
+        assert "both added and removed" in response.json["message"]
+        assert app.get("/runs/foo/").json["tags"] == ["a"]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            dict(tags=["a"]),
+            dict(add="a"),
+            dict(remove=[1]),
+            dict(add=["a,b"]),
+            dict(add=["x" * 257]),
+            ["a"],
+        ],
+    )
+    def test_invalid(self, app, body):
+        app.post_json("/runs/", dict(name="foo", tags=["z"]))
+        response = app.post_json("/runs/foo/tags/", body, expect_errors=True)
+        assert response.status_int == 400
+        assert app.get("/runs/foo/").json["tags"] == ["z"]
+
+    def test_missing_run(self, app):
+        response = app.post_json(
+            "/runs/nope/tags/", dict(add=["a"]), expect_errors=True
+        )
+        assert response.status_int == 404
+
+
 class TestRunControllerDateFilters:
     @pytest.fixture(scope="function", autouse=True)
     def runs(self, app):
