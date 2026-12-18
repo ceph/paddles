@@ -1,8 +1,11 @@
+import pytest
 import pytz
 import tzlocal
-from sqlalchemy import select
+from sqlalchemy import insert, select
 
 from paddles.models import Job, Run
+from paddles.models import runs as runs_module
+from paddles.models.run_tags import RunTag, normalize_tags
 
 
 class TestRunModel:
@@ -280,3 +283,94 @@ class TestRunModel:
         new_run = Run("run_tags_empty_json")
         run_json = new_run.__json__()
         assert run_json["tags"] == []
+
+    def test_add_tags_without_session(self):
+        new_run = Run("run_add_tags", tags=["alpha"])
+        new_run.add_tags(["beta", "alpha"])
+        assert new_run.tags == ["alpha", "beta"]
+
+    def test_add_tags_to_new_run_in_session(self, session, name):
+        new_run = Run(name)
+        session.add(new_run)
+        new_run.add_tags(["alpha", "beta"])
+        session.commit()
+        assert session.get(Run, new_run.id).tags == ["alpha", "beta"]
+
+    def test_add_tags_is_a_union(self, session, name):
+        new_run = Run(name, tags=["alpha", "beta"])
+        session.add(new_run)
+        session.commit()
+        new_run.add_tags(["beta", "gamma"])
+        session.commit()
+        assert new_run.tags == ["alpha", "beta", "gamma"]
+        rows = session.scalars(
+            select(RunTag.tag).where(RunTag.run_id == new_run.id)
+        ).all()
+        assert sorted(rows) == ["alpha", "beta", "gamma"]
+
+    def test_add_tags_normalizes_like_set_tags(self, session, name):
+        new_run = Run(name)
+        session.add(new_run)
+        new_run.add_tags([" alpha ", "", "   ", "alpha", "Beta"])
+        session.commit()
+        assert sorted(new_run.tags) == ["Beta", "alpha"]
+
+    def test_add_tags_empty_is_a_noop(self, session, name):
+        new_run = Run(name, tags=["alpha"])
+        session.add(new_run)
+        session.commit()
+        new_run.add_tags([])
+        session.commit()
+        assert new_run.tags == ["alpha"]
+
+    def test_add_tags_rejects_bad_input_like_set_tags(self):
+        new_run = Run("run_bad_tags")
+        with pytest.raises(TypeError):
+            new_run.add_tags("alpha")
+        with pytest.raises(TypeError):
+            new_run.add_tags(["alpha", 1])
+
+    def test_add_tags_tolerates_concurrent_insert(self, session, name):
+        # Simulate another transaction committing the same tag after this
+        # session loaded the run's tags: the insert must not raise.
+        new_run = Run(name)
+        session.add(new_run)
+        session.commit()
+        assert new_run.tags == []
+        session.execute(insert(RunTag).values(run_id=new_run.id, tag="alpha"))
+        new_run.add_tags(["alpha", "beta"])
+        session.commit()
+        rows = session.scalars(
+            select(RunTag.tag).where(RunTag.run_id == new_run.id)
+        ).all()
+        assert sorted(rows) == ["alpha", "beta"]
+        assert new_run.tags == ["alpha", "beta"]
+
+
+class TestNormalizeTags:
+    def test_strips_and_dedupes(self):
+        assert normalize_tags([" a ", "b", "a", "", "  "]) == ["a", "b"]
+
+    def test_keeps_case(self):
+        assert normalize_tags(["Reef", "reef"]) == ["Reef", "reef"]
+
+    def test_rejects_non_list(self):
+        with pytest.raises(TypeError):
+            normalize_tags("a")
+
+    def test_rejects_non_strings(self):
+        with pytest.raises(TypeError):
+            normalize_tags(["a", None])
+
+    @pytest.mark.parametrize("count", [1, 2, 3, 5, 7])
+    def test_add_tags_in_batches(self, session, name, monkeypatch, count):
+        monkeypatch.setattr(runs_module, "TAG_INSERT_BATCH_SIZE", 3)
+        new_run = Run(name)
+        session.add(new_run)
+        tags = [f"t{i}" for i in range(count)]
+        new_run.add_tags(tags)
+        session.commit()
+        rows = session.scalars(
+            select(RunTag.tag).where(RunTag.run_id == new_run.id)
+        ).all()
+        assert sorted(rows) == tags

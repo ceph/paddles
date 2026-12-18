@@ -286,6 +286,51 @@ class TestRunController:
         )
         assert response.status_int == 400
 
+    @pytest.mark.parametrize(
+        "bad_tag, message",
+        [
+            ("x" * 257, "is longer than 256 characters"),
+            ("  " + "x" * 257, "is longer than 256 characters"),
+            ("a\x00b", "contains a NUL character"),
+            ("a\ud800b", "is not valid Unicode"),
+        ],
+        ids=["too-long", "too-long-after-strip", "nul", "lone-surrogate"],
+    )
+    def test_create_run_rejects_unstorable_tags(self, app, session, bad_tag, message):
+        # PostgreSQL can't store these in run_tags.tag; reject them with a 400
+        # instead of failing the insert with a 500
+        response = app.post_json(
+            "/runs/", dict(name="foo", tags=["reef", bad_tag]), expect_errors=True
+        )
+        assert response.status_int == 400
+        assert message in response.json["message"]
+        assert session.scalars(select(Run).where(Run.name == "foo")).first() is None
+
+    @pytest.mark.parametrize(
+        "bad_tag, message",
+        [
+            ("x" * 257, "is longer than 256 characters"),
+            ("a\x00b", "contains a NUL character"),
+            ("a\ud800b", "is not valid Unicode"),
+        ],
+        ids=["too-long", "nul", "lone-surrogate"],
+    )
+    def test_put_tags_rejects_unstorable_tags(self, app, bad_tag, message):
+        app.post_json("/runs/", dict(name="foo", tags=["old"]))
+        response = app.put_json(
+            "/runs/foo/", dict(tags=["new", bad_tag]), expect_errors=True
+        )
+        assert response.status_int == 400
+        assert message in response.json["message"]
+        assert app.get("/runs/foo/").json["tags"] == ["old"]
+
+    def test_run_tags_at_the_length_limit_are_accepted(self, app):
+        app.post_json("/runs/", dict(name="foo", tags=["x" * 256]))
+        app.put_json("/runs/foo/", dict(tags=["x" * 256, "\U0001F600" * 256]))
+        assert sorted(app.get("/runs/foo/").json["tags"]) == sorted(
+            ["x" * 256, "\U0001F600" * 256]
+        )
+
     def test_put_nonexistent_run(self, app):
         response = app.put_json(
             "/runs/nope/", dict(tags=["x"]), expect_errors=True

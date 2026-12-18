@@ -11,6 +11,7 @@ from sqlalchemy import (
     select,
 )
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import (
     Mapped,
@@ -23,8 +24,13 @@ from sqlalchemy.orm.exc import DetachedInstanceError
 from paddles import conf
 from paddles.models import TEUTHOLOGY_TIMESTAMP_FMT, Base
 from paddles.models.jobs import Job
-from paddles.models.run_tags import RunTag
+from paddles.models.run_tags import RunTag, normalize_tags
 from paddles.util import local_datetime_to_utc, utcnow
+
+# Rows per INSERT in Run.add_tags(). Each row binds two parameters, and
+# PostgreSQL allows at most 65535 per statement.
+TAG_INSERT_BATCH_SIZE = 1000
+
 
 suite_names = [
     "big",
@@ -184,18 +190,7 @@ class Run(Base):
         return [row.tag for row in self.run_tag_rows]
 
     def set_tags(self, tags):
-        if not isinstance(tags, list):
-            raise TypeError("tags must be a list")
-        normalized = []
-        seen = set()
-        for item in tags:
-            if not isinstance(item, str):
-                raise TypeError("tags must be a list of strings")
-            tag = item.strip()
-            if not tag or tag in seen:
-                continue
-            seen.add(tag)
-            normalized.append(tag)
+        normalized = normalize_tags(tags)
         session = object_session(self)
         if session is not None:
             session.flush()
@@ -207,6 +202,50 @@ class Run(Base):
         self.run_tag_rows.clear()
         for tag in normalized:
             self.run_tag_rows.append(RunTag(tag=tag))
+
+    def add_tags(self, tags):
+        """
+        Add tags to this run, keeping the ones it already has.
+
+        Safe against concurrent callers adding the same tags to the same
+        run: rows that already exist are skipped by the database
+        (``ON CONFLICT DO NOTHING``), so a lost race never raises an
+        ``IntegrityError`` that would roll back the caller's transaction.
+
+        :raises TypeError: if tags is not a list of strings
+        """
+        normalized = normalize_tags(tags)
+        if not normalized:
+            return
+        session = object_session(self)
+        if session is None:
+            existing = set(self.tags)
+            for tag in normalized:
+                if tag not in existing:
+                    self.run_tag_rows.append(RunTag(tag=tag))
+            return
+        # The run may have been created in this transaction; it needs an id
+        session.flush()
+        existing = set(self.tags)
+        # A consistent order keeps concurrent inserts from deadlocking
+        missing = sorted(tag for tag in normalized if tag not in existing)
+        if not missing:
+            return
+        dialect = session.get_bind().dialect.name
+        if dialect == "postgresql":
+            insert = postgresql.insert
+        elif dialect == "sqlite":
+            insert = sqlite.insert
+        else:
+            raise NotImplementedError(f"add_tags() does not support {dialect}")
+        for start in range(0, len(missing), TAG_INSERT_BATCH_SIZE):
+            batch = missing[start:start + TAG_INSERT_BATCH_SIZE]
+            session.execute(
+                insert(RunTag)
+                .values([dict(run_id=self.id, tag=tag) for tag in batch])
+                .on_conflict_do_nothing(index_elements=["run_id", "tag"])
+            )
+        session.expire(self, ["run_tag_rows"])
 
     def __repr__(self):
         try:

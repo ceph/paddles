@@ -1,4 +1,5 @@
 import logging
+import reprlib
 
 from pecan import expose, request
 from sqlalchemy import desc, func, select
@@ -9,10 +10,35 @@ from paddles import models
 from paddles.controllers import create_run, date_from_string, error
 from paddles.controllers.util import offset_query
 from paddles.decorators import retryOperation
+from paddles.models.run_tags import unstorable_reason
 
 from ..models import Job
 
 log = logging.getLogger(__name__)
+
+
+def _valid_tags(tags):
+    """
+    Return the items of a job's ``tags`` value that can be stored as run
+    tags. Anything else is logged and skipped instead of failing the job
+    report: losing a job is worse than losing a tag.
+    """
+    if tags is None:
+        return []
+    if not isinstance(tags, list):
+        log.warning("Ignoring job tags that are not a list: %s", reprlib.repr(tags))
+        return []
+    valid = []
+    for tag in tags:
+        if not isinstance(tag, str):
+            log.warning("Ignoring a job tag that is not a string: %s", reprlib.repr(tag))
+            continue
+        reason = unstorable_reason(tag.strip())
+        if reason is not None:
+            log.warning("Ignoring a job tag that %s: %s", reason, reprlib.repr(tag))
+            continue
+        valid.append(tag)
+    return valid
 
 
 class JobController(object):
@@ -181,6 +207,7 @@ class JobsController(object):
                 with session.no_autoflush:
                     self.job = Job(data, self.run)
                 session.add(self.job)
+                self.run.add_tags(_valid_tags(data.get("tags")))
                 session.commit()
             except ValueError as e:
                 session.rollback()
@@ -209,6 +236,7 @@ class JobsController(object):
             ]
             self.job.job_id = str(max(numeric_ids or [1]) + 1)
             try:
+                self.run.add_tags(_valid_tags(data.get("tags")))
                 session.commit()
             except Exception as e:
                 log.error(f"failed to create job {str(e)=}")
