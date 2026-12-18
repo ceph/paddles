@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import json
 import threading
 from queue import Queue
@@ -201,3 +202,37 @@ class TestNodesControllerNew(object):
         print(statuses)
         num_locked = statuses.count(True)
         assert num_locked == should_succeed * num_per_attempt
+
+
+class TestSingleNodeLockRace(object):
+    def test_node_lock_one_winner(
+        self, paddles_server_url, user_names, node_names, nodes
+    ):
+        def lock_attempt(attempt):
+            name, user = attempt
+            response = requests.put(
+                f"{paddles_server_url}/nodes/{name}/lock",
+                json.dumps(
+                    dict(locked=True, locked_by=user, description=f"desc {user}")
+                ),
+                headers={"content-type": "application/json"},
+            )
+            return name, user, response
+
+        # grouped by node, so the pool sends every user at the same node at once
+        attempts = [(name, user) for name in node_names for user in user_names]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            results = list(executor.map(lock_attempt, attempts))
+
+        winners = {name: [] for name in node_names}
+        for name, user, response in results:
+            if response.status_code == 200:
+                winners[name].append(user)
+            else:
+                assert response.status_code == 403, response.text
+        for name in node_names:
+            assert len(winners[name]) == 1, f"{name} locked by {winners[name]}"
+            node = requests.get(f"{paddles_server_url}/nodes/{name}/").json()
+            assert node["locked"] is True
+            assert node["locked_by"] == winners[name][0]
+            assert node["description"] == f"desc {winners[name][0]}"
