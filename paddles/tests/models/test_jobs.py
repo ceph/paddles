@@ -1,7 +1,7 @@
 from datetime import datetime
 from sqlalchemy import select
 
-from paddles.models.jobs import Job
+from paddles.models.jobs import MAX_FAILURE_REASON_LEN, Job
 from paddles.models.nodes import Node
 from paddles.models.runs import Run
 from paddles.util import local_datetime_to_utc
@@ -210,3 +210,27 @@ class TestJobModel:
         job = Job(dict(job_id="38"), run)
         session.flush()
         assert job.package_source is None
+
+    def test_failure_reason_short_untouched(self, name):
+        reason = "x" * MAX_FAILURE_REASON_LEN
+        new_job = Job(dict(job_id=1, failure_reason=reason), Run(name))
+        assert new_job.failure_reason == reason
+
+    def test_failure_reason_truncated(self, session, name):
+        half = MAX_FAILURE_REASON_LEN // 2
+        reason = "head" + "x" * (MAX_FAILURE_REASON_LEN * 4) + "tail"
+        new_job = Job(dict(job_id=1, failure_reason=reason), Run(name))
+        session.add(new_job)
+        session.flush()
+        session.expire(new_job)
+        stored = new_job.failure_reason
+        marker = "\n[... truncated %s characters ...]\n" % (
+            len(reason) - MAX_FAILURE_REASON_LEN
+        )
+        assert stored == reason[:half] + marker + reason[-half:]
+
+    def test_failure_reason_truncated_on_update(self, name):
+        new_job = Job(dict(job_id=1), Run(name))
+        new_job.update(dict(failure_reason="x" * (MAX_FAILURE_REASON_LEN + 1)))
+        assert "[... truncated 1 characters ...]" in new_job.failure_reason
+        assert len(new_job.failure_reason) < MAX_FAILURE_REASON_LEN + 100

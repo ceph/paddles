@@ -42,6 +42,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Longest failure_reason stored, in characters.
+MAX_FAILURE_REASON_LEN = 64 * 1024
+
 
 class Job(Base):
     __tablename__ = "jobs"
@@ -195,6 +198,27 @@ class Job(Base):
         if self.status in ["pass", "fail"]:
             return self.status
         return status
+
+    @validates("failure_reason")
+    def validate_failure_reason(self, key, failure_reason):
+        """
+        Cap an oversized failure_reason, keeping its head and tail.
+        """
+        if (
+            not isinstance(failure_reason, str)
+            or len(failure_reason) <= MAX_FAILURE_REASON_LEN
+        ):
+            return failure_reason
+        log.warning(
+            "Truncating %s character failure_reason of job %s",
+            len(failure_reason),
+            self.job_id,
+        )
+        marker = "\n[... truncated %s characters ...]\n" % (
+            len(failure_reason) - MAX_FAILURE_REASON_LEN
+        )
+        half = MAX_FAILURE_REASON_LEN // 2
+        return failure_reason[:half] + marker + failure_reason[-half:]
 
     @property
     def href(self):
