@@ -35,7 +35,7 @@ def date_from_string(date_str, out_fmt=TEUTHOLOGY_TIMESTAMP_FMT, hours="00:00:00
             date_str = date.strftime(date_format)
         elif date_str == "yesterday":
             date = datetime.date.today()
-            date = date.replace(day=date.day - 1)
+            date = date - datetime.timedelta(days=1)
             date_str = date.strftime(date_format)
         else:
             date = datetime.datetime.strptime(date_str, date_format)
